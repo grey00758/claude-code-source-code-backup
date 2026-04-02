@@ -1,0 +1,309 @@
+name: Safe Sync Mirror
+
+# 触发条件：定时 + 手动
+on:
+  schedule:
+    # 每 10 分钟检查一次（可按需调整）
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      force_sync:
+        description: '强制全量同步（忽略检测）'
+        type: boolean
+        default: false
+
+env:
+  # ===== 配置区域 =====
+  # 被追踪的上游仓库地址（owner/repo 格式）
+  UPSTREAM_REPO_FULL: 'grey0758/claude-code-source-code'
+  # 需要追踪的分支列表（空格分隔）
+  TRACK_BRANCHES: 'main'
+  # 备份分支前缀
+  BACKUP_PREFIX: 'backup'
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+
+    steps:
+      - name: Checkout 备份仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 配置 Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: 备份 workflow 文件
+        run: |
+          mkdir -p /tmp/workflow-backup
+          cp -r .github /tmp/workflow-backup/
+
+      - name: 添加上游远程仓库
+        run: |
+          git clone --bare --quiet \
+            "https://x-access-token:${{ secrets.UPSTREAM_TOKEN }}@github.com/${{ env.UPSTREAM_REPO_FULL }}.git" \
+            /tmp/upstream-bare
+
+          git remote add upstream /tmp/upstream-bare || \
+            git remote set-url upstream /tmp/upstream-bare
+          git fetch upstream --prune
+          git remote set-head upstream -a >/dev/null 2>&1 || true
+
+      - name: 检测并同步各分支
+        id: sync
+        shell: bash
+        env:
+          FORCE_SYNC_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.force_sync || 'false' }}
+        run: |
+          set -euo pipefail
+
+          resolve_upstream_branch() {
+            local target_branch="$1"
+            local default_ref=""
+
+            if git rev-parse "upstream/${target_branch}" >/dev/null 2>&1; then
+              printf '%s\n' "$target_branch"
+              return 0
+            fi
+
+            default_ref=$(git symbolic-ref --quiet --short refs/remotes/upstream/HEAD 2>/dev/null || true)
+            default_ref="${default_ref#upstream/}"
+
+            if [ -n "$default_ref" ] && git rev-parse "upstream/${default_ref}" >/dev/null 2>&1; then
+              printf '%s\n' "$default_ref"
+              return 0
+            fi
+
+            return 1
+          }
+
+          commit_is_metadata_only() {
+            local commit="$1"
+            local files=""
+
+            files=$(git diff-tree --root --no-commit-id --name-only -r "$commit")
+            if [ -z "$files" ]; then
+              return 0
+            fi
+
+            if echo "$files" | grep -qv '^\.github/'; then
+              return 1
+            fi
+
+            return 0
+          }
+
+          range_is_metadata_only() {
+            local base_ref="${1:-}"
+            local head_ref="$2"
+            local commits=""
+            local commit=""
+
+            if [ -n "$base_ref" ]; then
+              commits=$(git rev-list --reverse "${base_ref}..${head_ref}")
+            else
+              commits=$(git rev-list --reverse "$head_ref")
+            fi
+
+            if [ -z "$commits" ]; then
+              return 0
+            fi
+
+            while read -r commit; do
+              [ -z "$commit" ] && continue
+              if ! commit_is_metadata_only "$commit"; then
+                return 1
+              fi
+            done <<< "$commits"
+
+            return 0
+          }
+
+          FORCE_PUSH_DETECTED=false
+          SYNC_SUMMARY=""
+          DATE_TAG=$(date +"%Y%m%d_%H%M%S")
+          FOUND_SYNCABLE_BRANCH=false
+
+          for BRANCH in ${{ env.TRACK_BRANCHES }}; do
+            echo "========================================"
+            echo "处理分支: $BRANCH"
+            echo "========================================"
+
+            UPSTREAM_BRANCH=$(resolve_upstream_branch "$BRANCH" || true)
+            if [ -z "$UPSTREAM_BRANCH" ]; then
+              echo "⚠ 上游分支 ${BRANCH} 不存在，且未找到可回退的默认分支，跳过"
+              SYNC_SUMMARY="${SYNC_SUMMARY}\n⚠ ${BRANCH}: 上游分支不存在"
+              continue
+            fi
+
+            FOUND_SYNCABLE_BRANCH=true
+            UPSTREAM_REMOTE_REF="upstream/${UPSTREAM_BRANCH}"
+            UPSTREAM_REF=$(git rev-parse "$UPSTREAM_REMOTE_REF")
+
+            if [ "$UPSTREAM_BRANCH" != "$BRANCH" ]; then
+              echo "ℹ 目标分支 ${BRANCH} 跟踪上游默认分支 ${UPSTREAM_BRANCH}"
+            fi
+
+            SHOULD_SYNC=true
+            if git rev-parse "origin/${BRANCH}" &>/dev/null; then
+              LOCAL_HEAD_REF=$(git rev-parse "origin/${BRANCH}")
+
+              if [ "$FORCE_SYNC_INPUT" = "true" ]; then
+                echo "↻ 分支 ${BRANCH}: 手动强制同步"
+                SYNC_SUMMARY="${SYNC_SUMMARY}\n↻ ${BRANCH}: 手动强制同步"
+              else
+                MERGE_BASE=$(git merge-base "$LOCAL_HEAD_REF" "$UPSTREAM_REF" 2>/dev/null || true)
+
+                if [ -z "$MERGE_BASE" ]; then
+                  if range_is_metadata_only "" "$LOCAL_HEAD_REF"; then
+                    echo "✓ 分支 ${BRANCH}: 首次同步（本地仅包含 workflow 引导内容）"
+                    SYNC_SUMMARY="${SYNC_SUMMARY}\n✓ ${BRANCH}: 首次同步"
+                  else
+                    echo "⚠ 分支 ${BRANCH}: 本地与上游已无共同历史，按强制推送处理"
+                    FORCE_PUSH_DETECTED=true
+                    BACKUP_BRANCH="${BACKUP_PREFIX}/${BRANCH}/force-push_${DATE_TAG}"
+
+                    LOST_COMMITS=$(git rev-list --oneline "${UPSTREAM_REF}..${LOCAL_HEAD_REF}" || true)
+                    NEW_COMMITS=$(git rev-list --oneline "${LOCAL_HEAD_REF}..${UPSTREAM_REF}" || true)
+                    LOST_COUNT=$(echo "$LOST_COMMITS" | grep -c '.' || true)
+                    NEW_COUNT=$(echo "$NEW_COMMITS" | grep -c '.' || true)
+
+                    echo "⚠ 强制推送检测!"
+                    echo "  本地 HEAD: ${LOCAL_HEAD_REF:0:12}"
+                    echo "  上游 HEAD: ${UPSTREAM_REF:0:12}"
+                    echo "  将丢失 ${LOST_COUNT} 个提交"
+                    echo "  新增 ${NEW_COUNT} 个提交"
+
+                    git branch "$BACKUP_BRANCH" "$LOCAL_HEAD_REF"
+                    git push origin "$BACKUP_BRANCH"
+                    echo "✓ 已备份到: ${BACKUP_BRANCH}"
+
+                    SYNC_SUMMARY="${SYNC_SUMMARY}\n⚠ ${BRANCH}: 强制推送! 丢失${LOST_COUNT}个提交, 新增${NEW_COUNT}个提交, 备份→${BACKUP_BRANCH}"
+                  fi
+                elif range_is_metadata_only "$MERGE_BASE" "$LOCAL_HEAD_REF"; then
+                  if [ "$MERGE_BASE" = "$UPSTREAM_REF" ]; then
+                    echo "✓ 分支 ${BRANCH} 已是最新"
+                    SYNC_SUMMARY="${SYNC_SUMMARY}\n✓ ${BRANCH}: 已是最新"
+                    SHOULD_SYNC=false
+                  else
+                    COMMIT_COUNT=$(git rev-list --count "${MERGE_BASE}..${UPSTREAM_REF}")
+                    echo "✓ 分支 ${BRANCH}: ${COMMIT_COUNT} 个新提交，正常同步"
+                    SYNC_SUMMARY="${SYNC_SUMMARY}\n✓ ${BRANCH}: ${COMMIT_COUNT} 个新提交"
+                  fi
+                else
+                  FORCE_PUSH_DETECTED=true
+                  BACKUP_BRANCH="${BACKUP_PREFIX}/${BRANCH}/force-push_${DATE_TAG}"
+
+                  LOST_COMMITS=$(git rev-list --oneline "${UPSTREAM_REF}..${LOCAL_HEAD_REF}" || true)
+                  NEW_COMMITS=$(git rev-list --oneline "${LOCAL_HEAD_REF}..${UPSTREAM_REF}" || true)
+                  LOST_COUNT=$(echo "$LOST_COMMITS" | grep -c '.' || true)
+                  NEW_COUNT=$(echo "$NEW_COMMITS" | grep -c '.' || true)
+
+                  echo "⚠ 强制推送检测!"
+                  echo "  本地 HEAD: ${LOCAL_HEAD_REF:0:12}"
+                  echo "  共同祖先: ${MERGE_BASE:0:12}"
+                  echo "  上游 HEAD: ${UPSTREAM_REF:0:12}"
+                  echo "  将丢失 ${LOST_COUNT} 个提交"
+                  echo "  新增 ${NEW_COUNT} 个提交"
+
+                  git branch "$BACKUP_BRANCH" "$LOCAL_HEAD_REF"
+                  git push origin "$BACKUP_BRANCH"
+                  echo "✓ 已备份到: ${BACKUP_BRANCH}"
+
+                  SYNC_SUMMARY="${SYNC_SUMMARY}\n⚠ ${BRANCH}: 强制推送! 丢失${LOST_COUNT}个提交, 新增${NEW_COUNT}个提交, 备份→${BACKUP_BRANCH}"
+                fi
+              fi
+            else
+              echo "本地分支 ${BRANCH} 不存在，首次同步"
+              SYNC_SUMMARY="${SYNC_SUMMARY}\n✓ ${BRANCH}: 首次同步"
+            fi
+
+            if [ "$SHOULD_SYNC" != "true" ]; then
+              continue
+            fi
+
+            git checkout -B "$BRANCH" "$UPSTREAM_REMOTE_REF"
+
+            cp -r /tmp/workflow-backup/.github ./ 2>/dev/null || true
+            if ! git diff --quiet -- .github/ 2>/dev/null || [ -n "$(git ls-files --others -- .github/)" ]; then
+              git add .github/
+              git commit -m "chore: preserve sync workflow" --no-verify -q
+            fi
+
+            git push origin "$BRANCH" --force
+            echo "✓ 分支 ${BRANCH} 已同步到上游最新"
+          done
+
+          if [ "$FOUND_SYNCABLE_BRANCH" != "true" ]; then
+            echo "未找到任何可同步的上游分支，请检查 UPSTREAM_REPO_FULL、分支名或 UPSTREAM_TOKEN 权限" >&2
+            exit 1
+          fi
+
+          echo "force_push_detected=${FORCE_PUSH_DETECTED}" >> "$GITHUB_OUTPUT"
+          echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "sync_summary<<EOF"
+            echo -e "$SYNC_SUMMARY"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 生成 Job Summary
+        if: always()
+        run: |
+          echo "## 🔄 同步报告" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**时间:** $(date '+%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_STEP_SUMMARY
+          echo "**上游:** \`${{ env.UPSTREAM_REPO_FULL }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ "${{ steps.sync.outputs.force_push_detected }}" = "true" ]; then
+            echo "### ⚠️ 检测到强制推送" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "已自动创建备份分支，请检查是否为正常操作。" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          echo "### 详情" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "${{ steps.sync.outputs.sync_summary }}" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+          BACKUPS=$(git branch -r --list "origin/${BACKUP_PREFIX}/*" --format='%(refname:short)' 2>/dev/null | sed 's|^origin/||' || echo "")
+          if [ -n "$BACKUPS" ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### 📦 现有备份" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            echo "$BACKUPS" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: 创建 Issue 通知（强制推送时）
+        if: steps.sync.outputs.force_push_detected == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const date = '${{ steps.sync.outputs.date_tag }}';
+            const summary = `${{ steps.sync.outputs.sync_summary }}`;
+
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `⚠️ 检测到上游强制推送 [${date}]`,
+              body: `## 强制推送警报\n\n` +
+                    `**检测时间:** ${date}\n` +
+                    `**上游仓库:** \`${{ env.UPSTREAM_REPO_FULL }}\`\n\n` +
+                    `### 同步详情\n\`\`\`\n${summary}\n\`\`\`\n\n` +
+                    `### 操作指南\n` +
+                    `- 如果确认是正常操作，请删除对应的 \`backup/\` 分支\n` +
+                    `- 如果是异常操作，备份分支中保留了强制推送前的完整历史\n\n` +
+                    `> 由 GitHub Actions 自动创建`,
+              labels: ['force-push-alert']
+            });
